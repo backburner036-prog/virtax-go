@@ -1,0 +1,332 @@
+package virtax
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/anypb"
+
+	clusterpb "github.com/backburner036-prog/virtax-go/gen/clusterpb"
+	clusterctlpb "github.com/backburner036-prog/virtax-go/gen/control/clusterpb"
+	diskpb "github.com/backburner036-prog/virtax-go/gen/control/diskpb"
+	hostpb "github.com/backburner036-prog/virtax-go/gen/control/hostpb"
+	insidepb "github.com/backburner036-prog/virtax-go/gen/control/insidepb"
+	machinectlpb "github.com/backburner036-prog/virtax-go/gen/control/machinepb"
+	networkpb "github.com/backburner036-prog/virtax-go/gen/control/networkpb"
+	pointpb "github.com/backburner036-prog/virtax-go/gen/control/pointpb"
+	secretpb "github.com/backburner036-prog/virtax-go/gen/control/secretpb"
+	zonepb "github.com/backburner036-prog/virtax-go/gen/control/zonepb"
+	machinepb "github.com/backburner036-prog/virtax-go/gen/machinepb"
+)
+
+// --- fakes ---------------------------------------------------------------
+
+type fakeCluster struct {
+	clusterctlpb.UnimplementedClusterServer
+	nodesCalls atomic.Int32
+	noLeader   atomic.Int32 // refuse this many Nodes calls as leaderless
+}
+
+func (f *fakeCluster) Nodes(ctx context.Context, _ *clusterctlpb.NodesRequest) (*clusterctlpb.NodesAnswer, error) {
+	f.nodesCalls.Add(1)
+	if f.noLeader.Add(-1) >= 0 {
+		detail, _ := anypb.New(&clusterpb.NoLeader{})
+		st, _ := status.New(codes.Unavailable, "no control node leads").WithDetails(detail)
+		return nil, st.Err()
+	}
+	leader := "control-1"
+	return &clusterctlpb.NodesAnswer{Leader: &leader}, nil
+}
+
+func (f *fakeCluster) Version(context.Context, *clusterctlpb.VersionRequest) (*clusterctlpb.VersionAnswer, error) {
+	return &clusterctlpb.VersionAnswer{Build: "test-build", Rules: 8}, nil
+}
+
+type fakeMachine struct {
+	machinectlpb.UnimplementedMachineServer
+	phase atomic.Int32
+}
+
+func (f *fakeMachine) Create(context.Context, *machinectlpb.CreateRequest) (*clusterpb.Placed, error) {
+	return &clusterpb.Placed{Id: "machine-1", Phase: machinepb.Phase_PHASE_RUNNING}, nil
+}
+
+func (f *fakeMachine) Get(_ context.Context, req *machinectlpb.GetRequest) (*clusterpb.Placed, error) {
+	if req.Machine == "missing" {
+		detail, _ := anypb.New(&machinepb.NoSuchMachine{Machine: req.Machine})
+		st, _ := status.New(codes.NotFound, "no such machine").WithDetails(detail)
+		return nil, st.Err()
+	}
+	return &clusterpb.Placed{Id: req.Machine, Phase: machinepb.Phase(f.phase.Load())}, nil
+}
+
+func (f *fakeMachine) List(context.Context, *machinectlpb.ListRequest) (*machinectlpb.ListAnswer, error) {
+	return &machinectlpb.ListAnswer{Machines: []*clusterpb.Placed{{Id: "machine-1"}}}, nil
+}
+
+func (f *fakeMachine) Stop(_ context.Context, req *machinectlpb.StopRequest) (*clusterpb.Wanted, error) {
+	return &clusterpb.Wanted{Machine: req.Machine, Wanted: machinepb.Phase_PHASE_STOPPED}, nil
+}
+
+func (f *fakeMachine) Remove(_ context.Context, req *machinectlpb.RemoveRequest) (*machinectlpb.RemoveAnswer, error) {
+	return &machinectlpb.RemoveAnswer{Removed: req.Machine, Left: []string{"disk-1"}}, nil
+}
+
+type fakeDisk struct{ diskpb.UnimplementedDiskServer }
+
+func (fakeDisk) FromImage(_ context.Context, req *diskpb.FromImageRequest) (*machinepb.Disk, error) {
+	return &machinepb.Disk{Id: "disk-1", Name: req.Described.GetName()}, nil
+}
+
+func (fakeDisk) Ready(_ context.Context, req *diskpb.ReadyRequest) (*machinepb.Disk, error) {
+	return &machinepb.Disk{Id: req.Disk, Ready: true}, nil
+}
+
+func (fakeDisk) List(context.Context, *diskpb.ListRequest) (*diskpb.ListAnswer, error) {
+	return &diskpb.ListAnswer{Disks: []*machinepb.Disk{{Id: "disk-1"}}}, nil
+}
+
+type fakeNetwork struct{ networkpb.UnimplementedNetworkServer }
+
+func (fakeNetwork) List(context.Context, *networkpb.ListRequest) (*networkpb.ListAnswer, error) {
+	return &networkpb.ListAnswer{Networks: []*machinepb.Network{{Id: "net-1"}}}, nil
+}
+
+type fakePoint struct{ pointpb.UnimplementedPointServer }
+
+func (fakePoint) List(context.Context, *pointpb.ListRequest) (*pointpb.ListAnswer, error) {
+	return &pointpb.ListAnswer{Points: []*machinepb.Point{{Id: "point-1", Ready: true}}}, nil
+}
+
+type fakeHost struct{ hostpb.UnimplementedHostServer }
+
+func (fakeHost) List(context.Context, *hostpb.ListRequest) (*hostpb.ListAnswer, error) {
+	return &hostpb.ListAnswer{Hosts: []*clusterpb.Host{{Id: "host-1"}}}, nil
+}
+
+type fakeZone struct{ zonepb.UnimplementedZoneServer }
+
+func (fakeZone) List(context.Context, *zonepb.ListRequest) (*zonepb.ListAnswer, error) {
+	return &zonepb.ListAnswer{Zones: []*clusterpb.Zone{{Id: "zone-1"}}}, nil
+}
+
+type fakeSecret struct{ secretpb.UnimplementedSecretServer }
+
+func (fakeSecret) ListStores(context.Context, *secretpb.ListStoresRequest) (*secretpb.ListStoresAnswer, error) {
+	return &secretpb.ListStoresAnswer{Stores: []*machinepb.SecretStore{{Id: "store-1"}}}, nil
+}
+
+type fakeInside struct{ insidepb.UnimplementedInsideServer }
+
+func (fakeInside) Exec(stream insidepb.Inside_ExecServer) error {
+	start, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	cmd := start.GetStart().GetExec().GetCommand()
+	if err := stream.Send(&insidepb.Written{Written: &insidepb.Written_Output{
+		Output: []byte(strings.Join(cmd, " ") + "\n"),
+	}}); err != nil {
+		return err
+	}
+	// Drain typed input until the caller ends it or half-closes.
+	for {
+		req, err := stream.Recv()
+		if err != nil {
+			break
+		}
+		if req.GetTyped().GetEnd() {
+			break
+		}
+	}
+	code := int32(0)
+	return stream.Send(&insidepb.Written{Written: &insidepb.Written_Exited{
+		Exited: &insidepb.Exited{Exited: &insidepb.Exited_Code{Code: code}},
+	}})
+}
+
+// --- harness -------------------------------------------------------------
+
+type fakes struct {
+	cluster *fakeCluster
+	machine *fakeMachine
+}
+
+func newTestClient(t *testing.T) (*Client, *fakes) {
+	t.Helper()
+	f := &fakes{cluster: &fakeCluster{}, machine: &fakeMachine{}}
+	f.machine.phase.Store(int32(machinepb.Phase_PHASE_RUNNING))
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	clusterctlpb.RegisterClusterServer(srv, f.cluster)
+	machinectlpb.RegisterMachineServer(srv, f.machine)
+	diskpb.RegisterDiskServer(srv, fakeDisk{})
+	networkpb.RegisterNetworkServer(srv, fakeNetwork{})
+	pointpb.RegisterPointServer(srv, fakePoint{})
+	hostpb.RegisterHostServer(srv, fakeHost{})
+	zonepb.RegisterZoneServer(srv, fakeZone{})
+	secretpb.RegisterSecretServer(srv, fakeSecret{})
+	insidepb.RegisterInsideServer(srv, fakeInside{})
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	client, err := NewClient("", withConn(conn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client, f
+}
+
+// --- tests ---------------------------------------------------------------
+
+func TestNewClientFromEnv(t *testing.T) {
+	t.Setenv("VIRTAX_API", "control.example")
+	t.Setenv("VIRTAX_API_KEY", "test-key")
+	c, err := NewClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+}
+
+func TestNewClientNoAPI(t *testing.T) {
+	t.Setenv("VIRTAX_API", "")
+	if _, err := NewClient(""); err == nil {
+		t.Fatal("want error with no API given or set")
+	}
+}
+
+func TestTargetOf(t *testing.T) {
+	cases := []struct {
+		api, target string
+		tls         bool
+		wantErr     bool
+	}{
+		{"control-1", "control-1:7400", false, false},
+		{"10.0.0.5", "10.0.0.5:7400", false, false},
+		{"host:9999", "host:9999", false, false},
+		{"https://api.example.com", "api.example.com:443", true, false},
+		{"https://api.example.com:8443", "", false, true},
+		{"http://api.example.com", "", false, true},
+	}
+	for _, tc := range cases {
+		target, tls, err := targetOf(tc.api)
+		if tc.wantErr != (err != nil) || target != tc.target || tls != tc.tls {
+			t.Errorf("targetOf(%q) = %q, %v, %v; want %q, %v, err=%v", tc.api, target, tls, err, tc.target, tc.tls, tc.wantErr)
+		}
+	}
+}
+
+func TestBearerMetadata(t *testing.T) {
+	md, err := bearer{"sekret"}.GetRequestMetadata(context.Background())
+	if err != nil || md["authorization"] != "Bearer sekret" {
+		t.Fatalf("metadata = %v, %v", md, err)
+	}
+	_ = metadata.Pairs() // metadata import guard for future cases
+}
+
+func TestServicesUnary(t *testing.T) {
+	c, _ := newTestClient(t)
+	ctx := context.Background()
+
+	if v, err := c.Cluster.Version(ctx); err != nil || v.Build != "test-build" {
+		t.Fatalf("Version = %v, %v", v, err)
+	}
+	if nodes, err := c.Cluster.Nodes(ctx); err != nil || nodes.GetLeader() != "control-1" {
+		t.Fatalf("Nodes = %v, %v", nodes, err)
+	}
+	start, err := c.Image.OCI(ctx, "docker.io/library/nginx:1.29", Described("quick-start", nil))
+	if err != nil || start.GetOci().GetDisk() != "disk-1" {
+		t.Fatalf("Image.OCI = %v, %v", start, err)
+	}
+	placed, err := c.Machine.Create(ctx, start, Described("quick-start", nil))
+	if err != nil || placed.Id != "machine-1" {
+		t.Fatalf("Machine.Create = %v, %v", placed, err)
+	}
+	if list, err := c.Machine.List(ctx, nil); err != nil || len(list) != 1 {
+		t.Fatalf("Machine.List = %v, %v", list, err)
+	}
+	if disks, err := c.Disk.List(ctx, nil); err != nil || len(disks) != 1 {
+		t.Fatalf("Disk.List = %v, %v", disks, err)
+	}
+	if nets, err := c.Network.List(ctx, nil); err != nil || len(nets) != 1 {
+		t.Fatalf("Network.List = %v, %v", nets, err)
+	}
+	if points, err := c.Point.List(ctx, nil); err != nil || len(points) != 1 {
+		t.Fatalf("Point.List = %v, %v", points, err)
+	}
+	if hosts, err := c.Host.List(ctx, nil); err != nil || len(hosts) != 1 {
+		t.Fatalf("Host.List = %v, %v", hosts, err)
+	}
+	if zones, err := c.Zone.List(ctx, nil); err != nil || len(zones) != 1 {
+		t.Fatalf("Zone.List = %v, %v", zones, err)
+	}
+	if stores, err := c.Secret.ListStores(ctx, nil); err != nil || len(stores) != 1 {
+		t.Fatalf("Secret.ListStores = %v, %v", stores, err)
+	}
+}
+
+func TestInsideRunStreaming(t *testing.T) {
+	c, _ := newTestClient(t)
+	stdout, stderr, code, err := c.Inside.Run(context.Background(), "machine-1", "uname", "-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(stdout) != "uname -a\n" || len(stderr) != 0 || code != 0 {
+		t.Fatalf("stdout=%q stderr=%q code=%d", stdout, stderr, code)
+	}
+}
+
+func TestErrorMapping(t *testing.T) {
+	c, _ := newTestClient(t)
+	_, err := c.Machine.Get(context.Background(), "missing")
+	var ve *Error
+	if !errors.As(err, &ve) {
+		t.Fatalf("err = %T %v, want *Error", err, err)
+	}
+	if ve.Code != codes.NotFound || ve.Detail != "virtax.machine.NoSuchMachine" {
+		t.Fatalf("Error = %+v", ve)
+	}
+}
+
+func TestNoLeaderRetry(t *testing.T) {
+	c, f := newTestClient(t)
+	f.cluster.noLeader.Store(2)
+	nodes, err := c.Cluster.Nodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nodes.GetLeader() != "control-1" || f.cluster.nodesCalls.Load() != 3 {
+		t.Fatalf("leader=%q calls=%d, want control-1 after 3 calls", nodes.GetLeader(), f.cluster.nodesCalls.Load())
+	}
+}
+
+func TestWaitPhase(t *testing.T) {
+	c, f := newTestClient(t)
+	placed, err := c.Machine.WaitPhase(context.Background(), "machine-1", machinepb.Phase_PHASE_RUNNING, time.Second)
+	if err != nil || placed.Phase != machinepb.Phase_PHASE_RUNNING {
+		t.Fatalf("WaitPhase = %v, %v", placed, err)
+	}
+	f.machine.phase.Store(int32(machinepb.Phase_PHASE_STOPPED))
+	if _, err := c.Machine.WaitPhase(context.Background(), "machine-1", machinepb.Phase_PHASE_RUNNING, 300*time.Millisecond); err == nil {
+		t.Fatal("want timeout error")
+	}
+}
