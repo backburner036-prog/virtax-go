@@ -215,7 +215,30 @@ func (s *Images) OCI(ctx context.Context, image string, described *machinepb.Des
 	if ready.Failed != nil {
 		return nil, fmt.Errorf("virtax: disk %s could not be made: %s", ready.Id, ready.GetFailed())
 	}
-	return &machinepb.Start{From: &machinepb.Start_Oci{Oci: &machinepb.FromOci{Disk: ready.Id}}}, nil
+	// The cluster refuses a start without size and inside, so fill the
+	// defaults the Python SDK fills at machine.create: 1 processor,
+	// 1 GiB, and what the image says to run.
+	oci := &machinepb.FromOci{
+		Disk: ready.Id,
+		Size: &machinepb.Size{Cpus: 1, Memory: GiB},
+	}
+	if says := ready.GetSays(); says != nil {
+		env := make(map[string]*machinepb.EnvValue, len(says.Env))
+		for name, value := range says.Env {
+			env[name] = &machinepb.EnvValue{EnvValue: &machinepb.EnvValue_Value{Value: value}}
+		}
+		oci.Inside = &machinepb.Inside{
+			Run: &machinepb.Run{
+				Command:    says.Command,
+				Args:       says.Args,
+				Workdir:    says.Workdir,
+				User:       says.User,
+				StopSignal: says.StopSignal,
+			},
+			Environment: &machinepb.Environment{Env: env},
+		}
+	}
+	return &machinepb.Start{From: &machinepb.Start_Oci{Oci: oci}}, nil
 }
 
 // EFI makes a boot disk from a raw image URL and waits for it.
@@ -231,7 +254,10 @@ func (s *Images) EFI(ctx context.Context, url string, described *machinepb.Descr
 	if ready.Failed != nil {
 		return nil, fmt.Errorf("virtax: disk %s could not be made: %s", ready.Id, ready.GetFailed())
 	}
-	return &machinepb.Start{From: &machinepb.Start_Efi{Efi: &machinepb.FromEfi{Disk: ready.Id}}}, nil
+	return &machinepb.Start{From: &machinepb.Start_Efi{Efi: &machinepb.FromEfi{
+		Disk: ready.Id,
+		Size: &machinepb.Size{Cpus: 1, Memory: GiB},
+	}}}, nil
 }
 
 // Networks is the networks of the cluster.
