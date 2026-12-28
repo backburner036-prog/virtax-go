@@ -119,7 +119,7 @@ Three layers, each usable on its own:
 
 | Python (`virtax.Client`) | Go (`virtax.Client`) | State |
 | --- | --- | --- |
-| `client.cluster` | `client.Cluster` (Nodes, Version, Totals) | subset — Python also has node/join/drain/leadership/events/pool; those are on `client.Raw.Cluster` |
+| `client.cluster` | `client.Cluster` (Nodes, Version, Totals) | subset — Python also has node/join/drain/leadership/pool; those are on `client.Raw.Cluster` |
 | `client.machine` | `client.Machine` (create/get/list, start/stop/pause/resume/hibernate/wake, capture, remove, WaitPhase) | subset |
 | `client.disk` | `client.Disk` (create/from-image/from-url/copy/get/list/ready/remove) | subset |
 | `client.image` | `client.Image` (OCI, EFI, Point starts made and waited for) | subset |
@@ -188,19 +188,25 @@ particular is never replayed, because what was already sent may have
 been carried out. That matches the Python SDK, which likewise does not
 retry duplex exec. The retry respects context cancellation.
 
-The honest limit: this client talks to **one endpoint** and retries it.
-It does not yet resolve the leader's own address from a `NoLeader`
-refusal and redial it the way a multi-node-aware client could; against
-a single-node cluster (the documented one-server setup) or the
-cluster's published `https://` API name, that makes no difference, and
-during a leader election the retry window covers the gap. If the wait
-runs out, the refusal surfaces as `*virtax.Error` and
+Leader following works the way the Python SDK's wire does: a bare
+cluster name resolves to the control nodes' addresses, the leader is
+found through `Nodes` (`leader` names a control, whose `at` is its
+address) and followed when its own address answers within a second —
+from behind a tunnel or proxy it may not, and calls then go on
+through the node that told of it. A connection that breaks without an
+API failure moves to another control node and finds the leader again.
+An `https://` endpoint is one endpoint with nothing to follow. If the
+leader wait runs out, the refusal surfaces as `*virtax.Error` and
 `virtax.IsNoLeader(err)` reports it.
 
-Other differences from the Python SDK, stated plainly: waits
-(`Machine.WaitPhase`) poll instead of following the cluster event
-stream, and there is no async twin — Go callers use goroutines and
-contexts, which every call takes.
+Waits follow the cluster event stream, as the Python SDK's do:
+`Machine.WaitPhase` opens `Cluster.Events` about the machine before
+first reading it, re-reads on each event and every few seconds beside
+the stream, and resumes a broken stream from the position before the
+last event seen. `Cluster.Events` is also wrapped directly. The one
+remaining difference from the Python SDK, stated plainly: there is no
+async twin — Go callers use goroutines and contexts, which every call
+takes.
 
 ## Code generation
 

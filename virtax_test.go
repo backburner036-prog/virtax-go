@@ -780,3 +780,155 @@ func TestTLSRootsViaDialOptions(t *testing.T) {
 		t.Fatalf("Version over caller-rooted TLS: %v (dial options not overriding defaults?)", err)
 	}
 }
+
+// --- leader following + event waits -------------------------------------
+
+type leaderNode struct {
+	clusterctlpb.UnimplementedClusterServer
+	name       string
+	leaderAt   string
+	versionHit atomic.Int32
+	breakNext  atomic.Int32 // refuse this many Version calls as a broken connection
+}
+
+func (n *leaderNode) Nodes(context.Context, *clusterctlpb.NodesRequest) (*clusterctlpb.NodesAnswer, error) {
+	leader := "control-2"
+	return &clusterctlpb.NodesAnswer{
+		Leader: &leader,
+		Controls: []*clusterpb.Control{
+			{Name: "control-1", At: "10.0.0.1"},
+			{Name: "control-2", At: n.leaderAt},
+		},
+	}, nil
+}
+
+func (n *leaderNode) Version(context.Context, *clusterctlpb.VersionRequest) (*clusterctlpb.VersionAnswer, error) {
+	n.versionHit.Add(1)
+	if n.breakNext.Add(-1) >= 0 {
+		// A broken connection, not an API failure: Unavailable, no detail.
+		return nil, status.Error(codes.Unavailable, "connection refused")
+	}
+	return &clusterctlpb.VersionAnswer{Build: n.name}, nil
+}
+
+func serveNode(t *testing.T, node *leaderNode) *bufconn.Listener {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	clusterctlpb.RegisterClusterServer(srv, node)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	return lis
+}
+
+func TestLeaderFollowing(t *testing.T) {
+	one := &leaderNode{name: "control-1", leaderAt: "10.0.0.2"}
+	two := &leaderNode{name: "control-2", leaderAt: "10.0.0.2"}
+	lis := map[string]*bufconn.Listener{
+		"10.0.0.1:7400": serveNode(t, one),
+		"10.0.0.2:7400": serveNode(t, two),
+	}
+	client, err := NewClient("cluster.test",
+		WithAPIKey(""),
+		withResolve(func(_ context.Context, host string) ([]string, error) {
+			if host == "cluster.test" {
+				return []string{"10.0.0.1"}, nil
+			}
+			return []string{host}, nil
+		}),
+		withDial(func(target string) (*grpc.ClientConn, error) {
+			l, ok := lis[target]
+			if !ok {
+				return nil, status.Errorf(codes.Unavailable, "no such node %s", target)
+			}
+			return grpc.NewClient("passthrough:///bufnet",
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+					return l.DialContext(ctx)
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()))
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// The first call finds the leader through control-1 and lands on it.
+	ans, err := client.Cluster.Version(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ans.Build != "control-2" || two.versionHit.Load() != 1 || one.versionHit.Load() != 0 {
+		t.Fatalf("version answered by %q (hits one=%d two=%d), want leader control-2",
+			ans.Build, one.versionHit.Load(), two.versionHit.Load())
+	}
+
+	// The leader's connection breaks: the call fails, the client moves
+	// on and finds the leader again, and the next call succeeds.
+	two.breakNext.Store(1)
+	if _, err := client.Cluster.Version(context.Background()); err == nil {
+		t.Fatal("broken leader connection: want error")
+	}
+	ans, err = client.Cluster.Version(context.Background())
+	if err != nil {
+		t.Fatalf("after leader break: %v", err)
+	}
+	if ans.Build != "control-2" {
+		t.Fatalf("after leader break answered by %q, want control-2", ans.Build)
+	}
+}
+
+type eventCluster struct {
+	clusterctlpb.UnimplementedClusterServer
+	machine *fakeMachine
+}
+
+func (e *eventCluster) Events(req *clusterctlpb.EventsRequest, stream clusterctlpb.Cluster_EventsServer) error {
+	// The machine reaches running shortly after the stream opens,
+	// told as a phase event at a shared position.
+	time.Sleep(50 * time.Millisecond)
+	e.machine.phase.Store(int32(machinepb.Phase_PHASE_RUNNING))
+	to := machinepb.Phase_PHASE_RUNNING
+	_ = stream.Send(&clusterctlpb.Event{At: 7, What: &clusterctlpb.Event_MachinePhase{
+		MachinePhase: &clusterctlpb.MachinePhase{Machine: "machine-1", To: to},
+	}})
+	<-stream.Context().Done()
+	return nil
+}
+
+func TestWaitPhaseFollowsEvents(t *testing.T) {
+	fm := &fakeMachine{}
+	fm.phase.Store(int32(machinepb.Phase_PHASE_STOPPED))
+	// Re-register cluster with the event stream on a fresh server.
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	clusterctlpb.RegisterClusterServer(srv, &eventCluster{machine: fm})
+	machinectlpb.RegisterMachineServer(srv, fm)
+	go srv.Serve(lis)
+	defer srv.Stop()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client, err := NewClient("", WithAPIKey(""), withConn(conn))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	placed, err := client.Machine.WaitPhase(context.Background(), "machine-1",
+		machinepb.Phase_PHASE_RUNNING, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if placed.Phase != machinepb.Phase_PHASE_RUNNING {
+		t.Fatalf("phase %s, want running", placed.Phase)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("wait took %s; the event should wake it, not the 3s re-read", took)
+	}
+}

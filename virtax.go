@@ -1,8 +1,9 @@
 // Package virtax is a Go client for the virtax control API: fast microVMs
 // under one API. The endpoint and API key are read from VIRTAX_API and
-// VIRTAX_API_KEY when not given, unary calls refused because no control
-// node leads are retried while a leader is elected, and failures are
-// reported as *Error carrying the API's own detail name.
+// VIRTAX_API_KEY when not given, the leader is followed across control
+// nodes, unary calls refused because no control node leads are retried
+// while a leader is elected, waits follow the cluster event stream, and
+// failures are reported as *Error carrying the API's own detail name.
 //
 // The hand-written services wrap a subset of the common calls — not the
 // full surface of the official Python SDK. The message types are the
@@ -121,57 +122,6 @@ func (b bearer) GetRequestMetadata(context.Context, ...string) (map[string]strin
 // proof must be allowed over it; an https endpoint still gets TLS.
 func (b bearer) RequireTransportSecurity() bool { return false }
 
-// wireConn retries calls the API refuses for want of a leader, with the
-// same patience as the Python SDK: up to the leader wait, pausing 200ms
-// and doubling to at most a second between tries. That covers unary
-// calls and the creation of a stream (NewStream). A refusal that only
-// surfaces later, on a stream's Send or Recv, is not retried — as in
-// the Python SDK, duplex exec in particular is never replayed, because
-// what was already sent may have been carried out.
-type wireConn struct {
-	inner      grpc.ClientConnInterface
-	leaderWait time.Duration
-}
-
-func (w *wireConn) retry(ctx context.Context, call func() error) error {
-	deadline := time.Now().Add(w.leaderWait)
-	pause := 200 * time.Millisecond
-	for {
-		err := call()
-		if err == nil || !IsNoLeader(wrapError(err)) {
-			return wrapError(err)
-		}
-		if time.Until(deadline) < pause {
-			return wrapError(err)
-		}
-		select {
-		case <-ctx.Done():
-			return wrapError(ctx.Err())
-		case <-time.After(pause):
-		}
-		if pause < time.Second {
-			pause *= 2
-			if pause > time.Second {
-				pause = time.Second
-			}
-		}
-	}
-}
-
-func (w *wireConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
-	return w.retry(ctx, func() error { return w.inner.Invoke(ctx, method, args, reply, opts...) })
-}
-
-func (w *wireConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	var stream grpc.ClientStream
-	err := w.retry(ctx, func() error {
-		var err error
-		stream, err = w.inner.NewStream(ctx, desc, method, opts...)
-		return err
-	})
-	return stream, err
-}
-
 // Raw holds every generated gRPC client of the control API, for calls the
 // wrapped services do not cover. They share the client's connection and
 // auth, and the leader retry on unary calls and stream creation. Stream
@@ -215,7 +165,7 @@ type Client struct {
 	Inside  *Inside
 	Raw     Raw
 
-	conn *grpc.ClientConn
+	wire *wireConn
 }
 
 // Option configures a Client.
@@ -227,6 +177,8 @@ type config struct {
 	leaderWait time.Duration
 	dialOpts   []grpc.DialOption
 	conn       grpc.ClientConnInterface // tests: a bufconn connection
+	resolve    func(ctx context.Context, host string) ([]string, error)
+	dial       func(target string) (*grpc.ClientConn, error)
 }
 
 // WithAPIKey sets the API key (or session token) every call carries,
@@ -260,6 +212,15 @@ func WithDialOptions(opts ...grpc.DialOption) Option {
 
 func withConn(conn grpc.ClientConnInterface) Option {
 	return func(c *config) { c.conn = conn }
+}
+
+// tests: fake resolution and dialing, for leader following
+func withResolve(fn func(ctx context.Context, host string) ([]string, error)) Option {
+	return func(c *config) { c.resolve = fn }
+}
+
+func withDial(fn func(target string) (*grpc.ClientConn, error)) Option {
+	return func(c *config) { c.dial = fn }
 }
 
 // targetOf reads an API address the way the Python SDK does: an
@@ -330,10 +291,9 @@ func NewClient(api string, opts ...Option) (*Client, error) {
 	}
 	key := cfg.resolveAPIKey()
 
-	var inner grpc.ClientConnInterface
-	var conn *grpc.ClientConn
+	var wire *wireConn
 	if cfg.conn != nil {
-		inner = cfg.conn
+		wire = &wireConn{single: cfg.conn, leaderWait: cfg.leaderWait}
 	} else {
 		target, tls, err := targetOf(api)
 		if err != nil {
@@ -353,15 +313,21 @@ func NewClient(api string, opts ...Option) (*Client, error) {
 		if key != "" {
 			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(bearer{key}))
 		}
-		conn, err = grpc.NewClient(target, dialOpts...)
-		if err != nil {
-			return nil, err
+		if host, port, follow := hostPortOf(api); follow {
+			// A bare cluster name or control address: resolve it,
+			// find the leader through Nodes, and follow its address.
+			wire = &wireConn{leaderWait: cfg.leaderWait, host: host, port: port,
+				dialOpts: dialOpts, resolve: cfg.resolve, dial: cfg.dial}
+		} else {
+			conn, err := grpc.NewClient(target, dialOpts...)
+			if err != nil {
+				return nil, err
+			}
+			wire = &wireConn{single: conn, leaderWait: cfg.leaderWait}
 		}
-		inner = conn
 	}
-	wire := &wireConn{inner: inner, leaderWait: cfg.leaderWait}
 
-	c := &Client{conn: conn}
+	c := &Client{wire: wire}
 	c.Raw = Raw{
 		Access:       accesspb.NewAccessClient(wire),
 		Certificate:  certificatepb.NewCertificateClient(wire),
@@ -386,7 +352,7 @@ func NewClient(api string, opts ...Option) (*Client, error) {
 		Zone:         zonepb.NewZoneClient(wire),
 	}
 	c.Cluster = &Clusters{raw: c.Raw.Cluster}
-	c.Machine = &Machines{raw: c.Raw.Machine}
+	c.Machine = &Machines{raw: c.Raw.Machine, cluster: c.Raw.Cluster}
 	c.Disk = &Disks{raw: c.Raw.Disk}
 	c.Network = &Networks{raw: c.Raw.Network}
 	c.Point = &Points{raw: c.Raw.Point}
@@ -401,8 +367,8 @@ func NewClient(api string, opts ...Option) (*Client, error) {
 // Close releases the connection. A client built on a borrowed connection
 // (tests) closes nothing.
 func (c *Client) Close() error {
-	if c.conn == nil {
+	if c.wire == nil {
 		return nil
 	}
-	return c.conn.Close()
+	return c.wire.close()
 }

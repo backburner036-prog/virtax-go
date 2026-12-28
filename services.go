@@ -60,8 +60,27 @@ func (s *Clusters) Totals(ctx context.Context) (*clusterctlpb.Totals, error) {
 	return s.raw.Totals(ctx, &clusterctlpb.TotalsRequest{})
 }
 
+// Events follows the cluster event stream: machine phase changes,
+// disk and point readiness, node joins, leader elections. With follow
+// the stream stays open for new events; after resumes past a position
+// (Event.At) already seen; machine and node narrow it to one thing.
+// The caller owns the stream and should cancel ctx to end it.
+func (s *Clusters) Events(ctx context.Context, after *uint64, follow bool, machine, node string) (clusterctlpb.Cluster_EventsClient, error) {
+	req := &clusterctlpb.EventsRequest{After: after, Follow: &follow}
+	if machine != "" {
+		req.Machine = &machine
+	}
+	if node != "" {
+		req.Node = &node
+	}
+	return s.raw.Events(ctx, req)
+}
+
 // Machines is the machines of the cluster.
-type Machines struct{ raw machinectlpb.MachineClient }
+type Machines struct {
+	raw     machinectlpb.MachineClient
+	cluster clusterctlpb.ClusterClient // the event stream waits follow
+}
 
 // Create starts a machine from start (an OCI image disk, an EFI disk, or a
 // point) and answers when the cluster has taken it, before it runs. Use
@@ -120,14 +139,31 @@ func (s *Machines) Remove(ctx context.Context, machine string) (*machinectlpb.Re
 	return s.raw.Remove(ctx, &machinectlpb.RemoveRequest{Machine: machine})
 }
 
-// WaitPhase polls a machine until it is in phase, the context ends, or
-// timeout passes (zero waits on the context alone). It is the polling
-// counterpart of the Python SDK's event-following waits.
+// WaitPhase waits until a machine is in phase, the context ends, or
+// timeout passes (zero waits on the context alone). Like the Python
+// SDK's waits it follows the cluster event stream about the machine,
+// opened before the machine is first read so no change slips between
+// the read and the stream, and re-reads the machine on each event and
+// every few seconds beside the stream — a stream that broke between
+// the ask and its first event is then found out at the next read. If
+// the event stream cannot be opened at all, it falls back to reading
+// every 250ms.
 func (s *Machines) WaitPhase(ctx context.Context, machine string, phase machinepb.Phase, timeout time.Duration) (*clusterpb.Placed, error) {
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+	}
+	wake := make(chan struct{}, 1)
+	if s.cluster != nil {
+		go s.followEvents(ctx, machine, wake)
+		// Give the stream a moment to start before the first read,
+		// as the Python SDK opens its follower before asking.
+		select {
+		case <-wake:
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+		}
 	}
 	for {
 		placed, err := s.Get(ctx, machine)
@@ -140,6 +176,63 @@ func (s *Machines) WaitPhase(ctx context.Context, machine string, phase machinep
 		select {
 		case <-ctx.Done():
 			return placed, fmt.Errorf("virtax: machine %s still %s, wanted %s: %w", machine, placed.Phase, phase, ctx.Err())
+		case <-wake:
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+// followEvents keeps an Events stream about one machine open until ctx
+// ends, waking the wait on every event. A stream that ends or breaks
+// is followed again from the position before the last event seen —
+// several events can share one position, and after gives only those
+// past it — after a short pause, as in the Python SDK.
+func (s *Machines) followEvents(ctx context.Context, machine string, wake chan<- struct{}) {
+	var after *uint64
+	var last uint64
+	seen := false
+	for ctx.Err() == nil {
+		follow := true
+		stream, err := s.cluster.Events(ctx, &clusterctlpb.EventsRequest{
+			After: after, Follow: &follow, Machine: &machine,
+		})
+		if err != nil {
+			// No stream: wake the wait so it falls back to its
+			// periodic re-reads, and try again shortly.
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+			continue
+		}
+		for {
+			event, err := stream.Recv()
+			if err != nil {
+				break
+			}
+			if !seen || event.At > last {
+				last, seen = event.At, true
+			}
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
+		if seen {
+			resume := last
+			if resume > 0 {
+				resume--
+			}
+			after = &resume
+		}
+		select {
+		case <-ctx.Done():
+			return
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
