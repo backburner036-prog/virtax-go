@@ -114,7 +114,7 @@ Three layers, each usable on its own:
 | `client.cluster` | `client.Cluster` (Nodes, Version, Totals) | wrapped |
 | `client.machine` | `client.Machine` (create/get/list, start/stop/pause/resume/hibernate/wake, capture, remove, WaitPhase) | wrapped |
 | `client.disk` | `client.Disk` (create/from-image/from-url/copy/get/list/ready/remove) | wrapped |
-| `client.image` | `client.Image` (OCI, EFI boot disks made and waited for) | wrapped |
+| `client.image` | `client.Image` (OCI, EFI, Point starts made and waited for) | wrapped |
 | `client.network` | `client.Network` (create/get/list/remove) | wrapped |
 | `client.point` | `client.Point` (get/list/ready/remove) | wrapped |
 | `client.host` | `client.Host` (get/list/remove) | wrapped |

@@ -95,6 +95,10 @@ func (fakeDisk) FromImage(_ context.Context, req *diskpb.FromImageRequest) (*mac
 	return &machinepb.Disk{Id: "disk-1", Name: req.Described.GetName()}, nil
 }
 
+func (fakeDisk) Copy(_ context.Context, req *diskpb.CopyRequest) (*machinepb.Disk, error) {
+	return &machinepb.Disk{Id: "disk-copy-of-" + req.Disk}, nil
+}
+
 func (fakeDisk) FromUrl(_ context.Context, req *diskpb.FromUrlRequest) (*machinepb.Disk, error) {
 	return &machinepb.Disk{Id: "disk-efi", Name: req.Described.GetName()}, nil
 }
@@ -123,6 +127,12 @@ func (fakeNetwork) List(context.Context, *networkpb.ListRequest) (*networkpb.Lis
 }
 
 type fakePoint struct{ pointpb.UnimplementedPointServer }
+
+func (fakePoint) Ready(_ context.Context, req *pointpb.ReadyRequest) (*machinepb.Point, error) {
+	return &machinepb.Point{Id: req.Point, Ready: true, Disks: []*machinepb.PointDisk{
+		{Name: "boot", Disk: "disk-boot"}, {Name: "data", Disk: "disk-data"},
+	}}, nil
+}
 
 func (fakePoint) List(context.Context, *pointpb.ListRequest) (*pointpb.ListAnswer, error) {
 	return &pointpb.ListAnswer{Points: []*machinepb.Point{{Id: "point-1", Ready: true}}}, nil
@@ -420,5 +430,23 @@ func TestErrorMappingNoDetail(t *testing.T) {
 	}
 	if IsNoLeader(err) {
 		t.Fatal("plain internal error reported as no-leader")
+	}
+}
+
+// A point start must carry a disk as well as the point (the cluster
+// refuses start.point.disk left out, seen live). Image.Point copies
+// the point's boot disk — not its data disks — and fills both.
+func TestImagePointCopiesBootDisk(t *testing.T) {
+	c, _ := newTestClient(t)
+	start, err := c.Image.Point(context.Background(), "point-1", Described("restored", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := start.GetPoint()
+	if from == nil || from.Point != "point-1" {
+		t.Fatalf("start = %v, want point point-1", start)
+	}
+	if from.Disk != "disk-copy-of-disk-boot" {
+		t.Fatalf("disk = %q, want a copy of the boot disk", from.Disk)
 	}
 }

@@ -260,6 +260,45 @@ func (s *Images) EFI(ctx context.Context, url string, described *machinepb.Descr
 	}}}, nil
 }
 
+// Point answers a start that carries on from a capture point: it waits
+// for the point, copies the point's boot disk, waits for the copy, and
+// fills both halves of FromPoint — the cluster refuses a point start
+// that leaves out start.point.disk, as it refuses an OCI start without
+// size. Mirrors the Python SDK's image.point.
+func (s *Images) Point(ctx context.Context, point string, described *machinepb.Described) (*machinepb.Start, error) {
+	ready, err := s.point.Ready(ctx, point)
+	if err != nil {
+		return nil, err
+	}
+	if ready.Failed != nil {
+		return nil, fmt.Errorf("virtax: point %s could not be kept: %s", ready.Id, ready.GetFailed())
+	}
+	boot := ""
+	for _, disk := range ready.Disks {
+		if disk.Name == "boot" {
+			boot = disk.Disk
+			break
+		}
+	}
+	if boot == "" {
+		return nil, fmt.Errorf("virtax: point %s has no boot disk", ready.Id)
+	}
+	copy, err := s.disk.Copy(ctx, boot, described)
+	if err != nil {
+		return nil, err
+	}
+	made, err := s.disk.Ready(ctx, copy.Id)
+	if err != nil {
+		return nil, err
+	}
+	if made.Failed != nil {
+		return nil, fmt.Errorf("virtax: disk %s could not be made: %s", made.Id, made.GetFailed())
+	}
+	return &machinepb.Start{From: &machinepb.Start_Point{Point: &machinepb.FromPoint{
+		Point: ready.Id, Disk: made.Id,
+	}}}, nil
+}
+
 // Networks is the networks of the cluster.
 type Networks struct{ raw networkpb.NetworkClient }
 

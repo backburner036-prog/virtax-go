@@ -64,9 +64,13 @@ func main() {
 	fmt.Println("original removed")
 
 	// Start a fresh machine from the point alone.
-	restored, err := client.Machine.Create(ctx, &machinepb.Start{
-		From: &machinepb.Start_Point{Point: &machinepb.FromPoint{Point: point.Id}},
-	}, virtax.Described("point-restored", nil))
+	// Image.Point copies the point's boot disk and fills the start;
+	// a bare FromPoint without disk is refused by the cluster.
+	start, err := client.Image.Point(ctx, point.Id, virtax.Described("point-restored", nil))
+	if err != nil {
+		log.Fatal(err)
+	}
+	restored, err := client.Machine.Create(ctx, start, virtax.Described("point-restored", nil))
 	if err != nil {
 		log.Fatal(err)
 	}
