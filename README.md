@@ -221,9 +221,14 @@ grant machine, kernel 6.18, DKMS host module loaded):
 - The first live run is what exposed the `start.oci.size` refusal
   above; the fix (fill size + inside from image-says) is covered by
   unit tests so it cannot regress silently.
-- A guest machine (nginx, 2 CPU / 2 GiB) and a capture point of it were
-  created on the same cluster through the API and left running as the
-  demo backdrop; `examples/point-restore` is that flow as a program.
+- `examples/point-restore` captured a running machine, removed the
+  original, and started a fresh machine from the point alone
+  (`Linux point-restored 6.18.66 …`, exited 0, cleaned up). Its first
+  live run exposed the same class of refusal — `start.point.disk` left
+  out — which is why `Image.Point` now copies the point's boot disk
+  into the start, mirroring the Python SDK's `image.point`.
+- `examples/exec-stream` typed two lines into `cat` inside a machine
+  over the streaming exec API and read them back live, exit code 0.
 
 ## What was built during the hackathon
 
