@@ -63,6 +63,9 @@ func (f *fakeMachine) Create(context.Context, *machinectlpb.CreateRequest) (*clu
 }
 
 func (f *fakeMachine) Get(_ context.Context, req *machinectlpb.GetRequest) (*clusterpb.Placed, error) {
+	if req.Machine == "plain" {
+		return nil, status.Error(codes.Internal, "boom")
+	}
 	if req.Machine == "missing" {
 		detail, _ := anypb.New(&machinepb.NoSuchMachine{Machine: req.Machine})
 		st, _ := status.New(codes.NotFound, "no such machine").WithDetails(detail)
@@ -86,11 +89,27 @@ func (f *fakeMachine) Remove(_ context.Context, req *machinectlpb.RemoveRequest)
 type fakeDisk struct{ diskpb.UnimplementedDiskServer }
 
 func (fakeDisk) FromImage(_ context.Context, req *diskpb.FromImageRequest) (*machinepb.Disk, error) {
+	if strings.Contains(req.Image, "missing") {
+		return &machinepb.Disk{Id: "disk-failed"}, nil
+	}
 	return &machinepb.Disk{Id: "disk-1", Name: req.Described.GetName()}, nil
 }
 
+func (fakeDisk) FromUrl(_ context.Context, req *diskpb.FromUrlRequest) (*machinepb.Disk, error) {
+	return &machinepb.Disk{Id: "disk-efi", Name: req.Described.GetName()}, nil
+}
+
 func (fakeDisk) Ready(_ context.Context, req *diskpb.ReadyRequest) (*machinepb.Disk, error) {
-	return &machinepb.Disk{Id: req.Disk, Ready: true}, nil
+	if req.Disk == "disk-failed" {
+		failed := "image not found"
+		return &machinepb.Disk{Id: req.Disk, Failed: &failed}, nil
+	}
+	workdir, user, stop := "/srv", "www", "SIGTERM"
+	return &machinepb.Disk{Id: req.Disk, Ready: true, Says: &machinepb.ImageSays{
+		Image: "docker.io/library/nginx:1.29", Command: []string{"nginx"},
+		Args: []string{"-g", "daemon off;"}, Env: map[string]string{"MODE": "prod"},
+		Workdir: &workdir, User: &user, StopSignal: &stop,
+	}}, nil
 }
 
 func (fakeDisk) List(context.Context, *diskpb.ListRequest) (*diskpb.ListAnswer, error) {
@@ -328,5 +347,78 @@ func TestWaitPhase(t *testing.T) {
 	f.machine.phase.Store(int32(machinepb.Phase_PHASE_STOPPED))
 	if _, err := c.Machine.WaitPhase(context.Background(), "machine-1", machinepb.Phase_PHASE_RUNNING, 300*time.Millisecond); err == nil {
 		t.Fatal("want timeout error")
+	}
+}
+
+// The cluster refuses a start that leaves out size or inside
+// (InvalidArgument: the request leaves out start.oci.size, seen live
+// against virtax 0.1.24). Image.OCI must fill both: the Python SDK's
+// default size, and what the image says to run.
+func TestImageOCIFillsSizeAndInside(t *testing.T) {
+	c, _ := newTestClient(t)
+	start, err := c.Image.OCI(context.Background(), "docker.io/library/nginx:1.29", Described("web", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oci := start.GetOci()
+	if oci == nil {
+		t.Fatalf("start = %v, want OCI", start)
+	}
+	if oci.Disk != "disk-1" {
+		t.Fatalf("disk = %q, want disk-1", oci.Disk)
+	}
+	if oci.Size.GetCpus() != 1 || oci.Size.GetMemory() != GiB {
+		t.Fatalf("size = %+v, want 1 CPU / 1 GiB", oci.Size)
+	}
+	run := oci.Inside.GetRun()
+	if run == nil || len(run.Command) != 1 || run.Command[0] != "nginx" {
+		t.Fatalf("inside.run = %+v, want nginx from image says", run)
+	}
+	if len(run.Args) != 2 || run.GetWorkdir() != "/srv" || run.GetUser() != "www" || run.GetStopSignal() != "SIGTERM" {
+		t.Fatalf("inside.run = %+v, want args/workdir/user/stop signal carried", run)
+	}
+	env := oci.Inside.GetEnvironment().GetEnv()
+	if env["MODE"].GetValue() != "prod" {
+		t.Fatalf("env = %v, want MODE=prod", env)
+	}
+}
+
+func TestImageEFIFillsSize(t *testing.T) {
+	c, _ := newTestClient(t)
+	start, err := c.Image.EFI(context.Background(), "https://example.invalid/disk.raw", Described("efi", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	efi := start.GetEfi()
+	if efi == nil || efi.Disk != "disk-efi" {
+		t.Fatalf("start = %v, want EFI from disk-efi", start)
+	}
+	if efi.Size.GetCpus() != 1 || efi.Size.GetMemory() != GiB {
+		t.Fatalf("size = %+v, want 1 CPU / 1 GiB", efi.Size)
+	}
+}
+
+func TestImageFailedDisk(t *testing.T) {
+	c, _ := newTestClient(t)
+	_, err := c.Image.OCI(context.Background(), "docker.io/library/missing:0", Described("web", nil))
+	if err == nil || !strings.Contains(err.Error(), "image not found") {
+		t.Fatalf("err = %v, want the disk failure surfaced", err)
+	}
+}
+
+// An API failure without a detail message still maps to *Error, with an
+// empty Detail and the gRPC code and message intact.
+func TestErrorMappingNoDetail(t *testing.T) {
+	c, _ := newTestClient(t)
+	_, err := c.Machine.Get(context.Background(), "plain")
+	var ve *Error
+	if !errors.As(err, &ve) {
+		t.Fatalf("err = %T %v, want *Error", err, err)
+	}
+	if ve.Code != codes.Internal || ve.Detail != "" || ve.Message != "boom" {
+		t.Fatalf("Error = %+v", ve)
+	}
+	if IsNoLeader(err) {
+		t.Fatal("plain internal error reported as no-leader")
 	}
 }
