@@ -1,8 +1,10 @@
 #!/bin/sh
 # Regenerate the Go protobuf/gRPC code in gen/ from the vendored .proto files.
-# Needs: protoc, protoc-gen-go, protoc-gen-go-grpc on PATH, e.g.
-#   go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-#   go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+# Needs: protoc, protoc-gen-go, protoc-gen-go-grpc on PATH. The plugin
+# versions are pinned to go.mod (protobuf v1.34.2, grpc v1.64.0) so
+# regeneration is reproducible; install exactly those:
+#   go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
+#   go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.64.0
 set -eu
 cd "$(dirname "$0")"
 MOD=github.com/backburner036-prog/virtax-go

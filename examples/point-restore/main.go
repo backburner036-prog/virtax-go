@@ -14,7 +14,8 @@ import (
 )
 
 func main() {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
 	client, err := virtax.NewClient("")
 	if err != nil {
 		log.Fatal(err)

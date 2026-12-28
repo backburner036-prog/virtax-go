@@ -195,7 +195,8 @@ func (s *Disks) Remove(ctx context.Context, disk string) (*diskpb.RemoveAnswer, 
 }
 
 // Images makes boot disks and waits for them in one call, answering what
-// Machines.Create takes — client.image in the Python SDK.
+// Machines.Create takes. It covers the OCI/EFI/point starts only; the
+// Python SDK's wider image surface is not wrapped.
 type Images struct {
 	disk  *Disks
 	point *Points
@@ -215,9 +216,12 @@ func (s *Images) OCI(ctx context.Context, image string, described *machinepb.Des
 	if ready.Failed != nil {
 		return nil, fmt.Errorf("virtax: disk %s could not be made: %s", ready.Id, ready.GetFailed())
 	}
-	// The cluster refuses a start without size and inside, so fill the
-	// defaults the Python SDK fills at machine.create: 1 processor,
-	// 1 GiB, and what the image says to run.
+	// The cluster refuses a start without size and inside, so this
+	// client fills both here: 1 processor and 1 GiB, and what the image
+	// says to run copied into inside. That is this client's workaround,
+	// not a port of the Python SDK: Python's image.oci fills no size
+	// (machine.create fills it there) and does not send what the image
+	// says, leaving the cluster to apply the image defaults.
 	oci := &machinepb.FromOci{
 		Disk: ready.Id,
 		Size: &machinepb.Size{Cpus: 1, Memory: GiB},

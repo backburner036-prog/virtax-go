@@ -16,7 +16,8 @@ import (
 )
 
 func main() {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 	client, err := virtax.NewClient("")
 	if err != nil {
 		log.Fatal(err)
@@ -40,6 +41,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer cmd.Close()
 	if err := cmd.Write([]byte("hello from virtax-go\nstreaming stdin works\n")); err != nil {
 		log.Fatal(err)
 	}
@@ -55,7 +57,11 @@ func main() {
 			log.Fatal(err)
 		}
 		if out.Exited != nil {
-			fmt.Printf("exited %d\n", out.Exited.GetCode())
+			if sig := out.Exited.GetSignal(); sig != "" {
+				fmt.Printf("killed by signal %s\n", sig)
+			} else {
+				fmt.Printf("exited %d\n", out.Exited.GetCode())
+			}
 			continue
 		}
 		if out.Errors {

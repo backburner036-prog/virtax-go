@@ -2,7 +2,16 @@ package virtax
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"io"
+	"math/big"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -11,11 +20,11 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
-	"google.golang.org/protobuf/types/known/anypb"
 
 	clusterpb "github.com/backburner036-prog/virtax-go/gen/clusterpb"
 	clusterctlpb "github.com/backburner036-prog/virtax-go/gen/control/clusterpb"
@@ -36,13 +45,21 @@ type fakeCluster struct {
 	clusterctlpb.UnimplementedClusterServer
 	nodesCalls atomic.Int32
 	noLeader   atomic.Int32 // refuse this many Nodes calls as leaderless
+	auth       atomic.Value // last authorization metadata seen, string
 }
 
 func (f *fakeCluster) Nodes(ctx context.Context, _ *clusterctlpb.NodesRequest) (*clusterctlpb.NodesAnswer, error) {
 	f.nodesCalls.Add(1)
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		if vals := md.Get("authorization"); len(vals) > 0 {
+			f.auth.Store(vals[0])
+		}
+	}
 	if f.noLeader.Add(-1) >= 0 {
-		detail, _ := anypb.New(&clusterpb.NoLeader{})
-		st, _ := status.New(codes.Unavailable, "no control node leads").WithDetails(detail)
+		// Exactly as a grpc-go server sends it: the detail message
+		// itself to WithDetails, once. (Wrapping it in anypb.New first
+		// would double-wrap the Any and hide client bugs.)
+		st, _ := status.New(codes.Unavailable, "no control node leads").WithDetails(&clusterpb.NoLeader{})
 		return nil, st.Err()
 	}
 	leader := "control-1"
@@ -67,8 +84,7 @@ func (f *fakeMachine) Get(_ context.Context, req *machinectlpb.GetRequest) (*clu
 		return nil, status.Error(codes.Internal, "boom")
 	}
 	if req.Machine == "missing" {
-		detail, _ := anypb.New(&machinepb.NoSuchMachine{Machine: req.Machine})
-		st, _ := status.New(codes.NotFound, "no such machine").WithDetails(detail)
+		st, _ := status.New(codes.NotFound, "no such machine").WithDetails(&machinepb.NoSuchMachine{Machine: req.Machine})
 		return nil, st.Err()
 	}
 	return &clusterpb.Placed{Id: req.Machine, Phase: machinepb.Phase(f.phase.Load())}, nil
@@ -120,13 +136,17 @@ func (fakeDisk) List(context.Context, *diskpb.ListRequest) (*diskpb.ListAnswer, 
 	return &diskpb.ListAnswer{Disks: []*machinepb.Disk{{Id: "disk-1"}}}, nil
 }
 
-type fakeNetwork struct{ networkpb.UnimplementedNetworkServer }
+type fakeNetwork struct {
+	networkpb.UnimplementedNetworkServer
+}
 
 func (fakeNetwork) List(context.Context, *networkpb.ListRequest) (*networkpb.ListAnswer, error) {
 	return &networkpb.ListAnswer{Networks: []*machinepb.Network{{Id: "net-1"}}}, nil
 }
 
-type fakePoint struct{ pointpb.UnimplementedPointServer }
+type fakePoint struct {
+	pointpb.UnimplementedPointServer
+}
 
 func (fakePoint) Ready(_ context.Context, req *pointpb.ReadyRequest) (*machinepb.Point, error) {
 	return &machinepb.Point{Id: req.Point, Ready: true, Disks: []*machinepb.PointDisk{
@@ -150,15 +170,21 @@ func (fakeZone) List(context.Context, *zonepb.ListRequest) (*zonepb.ListAnswer, 
 	return &zonepb.ListAnswer{Zones: []*clusterpb.Zone{{Id: "zone-1"}}}, nil
 }
 
-type fakeSecret struct{ secretpb.UnimplementedSecretServer }
+type fakeSecret struct {
+	secretpb.UnimplementedSecretServer
+}
 
 func (fakeSecret) ListStores(context.Context, *secretpb.ListStoresRequest) (*secretpb.ListStoresAnswer, error) {
 	return &secretpb.ListStoresAnswer{Stores: []*machinepb.SecretStore{{Id: "store-1"}}}, nil
 }
 
-type fakeInside struct{ insidepb.UnimplementedInsideServer }
+type fakeInside struct {
+	insidepb.UnimplementedInsideServer
+	sawEnd       atomic.Bool
+	sawHalfClose atomic.Bool
+}
 
-func (fakeInside) Exec(stream insidepb.Inside_ExecServer) error {
+func (f *fakeInside) Exec(stream insidepb.Inside_ExecServer) error {
 	start, err := stream.Recv()
 	if err != nil {
 		return err
@@ -169,20 +195,43 @@ func (fakeInside) Exec(stream insidepb.Inside_ExecServer) error {
 	}}); err != nil {
 		return err
 	}
-	// Drain typed input until the caller ends it or half-closes.
+	// Drain typed input until the caller ends it, half-closes, or goes away.
 	for {
 		req, err := stream.Recv()
 		if err != nil {
+			if err == io.EOF {
+				f.sawHalfClose.Store(true)
+			}
 			break
 		}
 		if req.GetTyped().GetEnd() {
-			break
+			f.sawEnd.Store(true)
+			// Keep reading: End must also half-close, which arrives
+			// as io.EOF on the next Recv.
+			continue
 		}
 	}
-	code := int32(0)
-	return stream.Send(&insidepb.Written{Written: &insidepb.Written_Exited{
-		Exited: &insidepb.Exited{Exited: &insidepb.Exited_Code{Code: code}},
-	}})
+	switch {
+	case len(cmd) > 0 && cmd[0] == "signal":
+		return stream.Send(&insidepb.Written{Written: &insidepb.Written_Exited{
+			Exited: &insidepb.Exited{Exited: &insidepb.Exited_Signal{Signal: "SIGKILL"}},
+		}})
+	case len(cmd) > 0 && cmd[0] == "noexit":
+		return nil // stream ends with no exit reported
+	default:
+		code := int32(0)
+		return stream.Send(&insidepb.Written{Written: &insidepb.Written_Exited{
+			Exited: &insidepb.Exited{Exited: &insidepb.Exited_Code{Code: code}},
+		}})
+	}
+}
+
+func (f *fakeInside) Logs(req *insidepb.LogsRequest, stream insidepb.Inside_LogsServer) error {
+	if req.Machine == "missing" {
+		st, _ := status.New(codes.NotFound, "no such machine").WithDetails(&machinepb.NoSuchMachine{Machine: req.Machine})
+		return st.Err()
+	}
+	return stream.Send(&insidepb.Line{Line: "hello from " + req.Machine})
 }
 
 // --- harness -------------------------------------------------------------
@@ -190,11 +239,12 @@ func (fakeInside) Exec(stream insidepb.Inside_ExecServer) error {
 type fakes struct {
 	cluster *fakeCluster
 	machine *fakeMachine
+	inside  *fakeInside
 }
 
-func newTestClient(t *testing.T) (*Client, *fakes) {
+func newTestClient(t *testing.T, dialOpts ...grpc.DialOption) (*Client, *fakes) {
 	t.Helper()
-	f := &fakes{cluster: &fakeCluster{}, machine: &fakeMachine{}}
+	f := &fakes{cluster: &fakeCluster{}, machine: &fakeMachine{}, inside: &fakeInside{}}
 	f.machine.phase.Store(int32(machinepb.Phase_PHASE_RUNNING))
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
@@ -206,13 +256,15 @@ func newTestClient(t *testing.T) (*Client, *fakes) {
 	hostpb.RegisterHostServer(srv, fakeHost{})
 	zonepb.RegisterZoneServer(srv, fakeZone{})
 	secretpb.RegisterSecretServer(srv, fakeSecret{})
-	insidepb.RegisterInsideServer(srv, fakeInside{})
+	insidepb.RegisterInsideServer(srv, f.inside)
 	go srv.Serve(lis)
 	t.Cleanup(srv.Stop)
 
-	conn, err := grpc.NewClient("passthrough:///bufnet",
+	opts := []grpc.DialOption{
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	}
+	conn, err := grpc.NewClient("passthrough:///bufnet", append(opts, dialOpts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,9 +304,18 @@ func TestTargetOf(t *testing.T) {
 		{"control-1", "control-1:7400", false, false},
 		{"10.0.0.5", "10.0.0.5:7400", false, false},
 		{"host:9999", "host:9999", false, false},
+		{"2001:db8::1", "[2001:db8::1]:7400", false, false},
+		{"::1", "[::1]:7400", false, false},
+		{"fe80::1%eth0", "[fe80::1%eth0]:7400", false, false},
+		{"[2001:db8::1]", "[2001:db8::1]:7400", false, false},
+		{"[2001:db8::1]:9999", "[2001:db8::1]:9999", false, false},
 		{"https://api.example.com", "api.example.com:443", true, false},
 		{"https://api.example.com:8443", "", false, true},
 		{"http://api.example.com", "", false, true},
+		{"a:b:c", "", false, true},
+		{"host:", "", false, true},
+		{"[2001:db8::1", "", false, true},
+		{"", "", false, true},
 	}
 	for _, tc := range cases {
 		target, tls, err := targetOf(tc.api)
@@ -269,7 +330,6 @@ func TestBearerMetadata(t *testing.T) {
 	if err != nil || md["authorization"] != "Bearer sekret" {
 		t.Fatalf("metadata = %v, %v", md, err)
 	}
-	_ = metadata.Pairs() // metadata import guard for future cases
 }
 
 func TestServicesUnary(t *testing.T) {
@@ -448,5 +508,275 @@ func TestImagePointCopiesBootDisk(t *testing.T) {
 	}
 	if from.Disk != "disk-copy-of-disk-boot" {
 		t.Fatalf("disk = %q, want a copy of the boot disk", from.Disk)
+	}
+}
+
+// The detail name must survive the real wire shape: a grpc-go server
+// attaches the detail message itself with WithDetails, and Details()
+// on the receiving side decodes it to the registered proto type, never
+// *anypb.Any. wrapError reads the TypeUrl off the status proto instead.
+func TestWrapErrorRealWireShape(t *testing.T) {
+	st, err := status.New(codes.Unavailable, "no control node leads").WithDetails(&clusterpb.NoLeader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := wrapError(st.Err())
+	var ve *Error
+	if !errors.As(wrapped, &ve) {
+		t.Fatalf("wrapped = %T %v, want *Error", wrapped, wrapped)
+	}
+	if ve.Code != codes.Unavailable || ve.Detail != "virtax.cluster.NoLeader" {
+		t.Fatalf("Error = %+v, want Unavailable / virtax.cluster.NoLeader", ve)
+	}
+	if !IsNoLeader(wrapped) {
+		t.Fatal("IsNoLeader false for a real NoLeader status")
+	}
+	// Wrapping twice must not nest.
+	if again := wrapError(wrapped); again != wrapped {
+		t.Fatalf("wrapError(wrapError(err)) = %v, want the same error", again)
+	}
+
+	st, err = status.New(codes.NotFound, "no such machine").WithDetails(&machinepb.NoSuchMachine{Machine: "m-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped = wrapError(st.Err())
+	if !errors.As(wrapped, &ve) || ve.Detail != "virtax.machine.NoSuchMachine" {
+		t.Fatalf("Error = %+v, want Detail virtax.machine.NoSuchMachine", ve)
+	}
+	if IsNoLeader(wrapped) {
+		t.Fatal("NoSuchMachine reported as no-leader")
+	}
+}
+
+// The bearer proof must arrive on a real RPC, not just exist as metadata.
+func TestBearerMetadataOnRPC(t *testing.T) {
+	c, f := newTestClient(t, grpc.WithPerRPCCredentials(bearer{"sekret"}))
+	if _, err := c.Cluster.Nodes(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.cluster.auth.Load().(string); got != "Bearer sekret" {
+		t.Fatalf("authorization on the wire = %q, want %q", got, "Bearer sekret")
+	}
+}
+
+// WithAPIKey("") is explicit: no key, even with VIRTAX_API_KEY set.
+func TestWithAPIKeyExplicitEmpty(t *testing.T) {
+	t.Setenv("VIRTAX_API_KEY", "env-key")
+
+	var cfg config
+	if got := cfg.resolveAPIKey(); got != "env-key" {
+		t.Fatalf("no option: key = %q, want env-key", got)
+	}
+	WithAPIKey("")(&cfg)
+	if got := cfg.resolveAPIKey(); got != "" {
+		t.Fatalf("WithAPIKey(\"\"): key = %q, want empty (no env fallback)", got)
+	}
+	WithAPIKey("given")(&cfg)
+	if got := cfg.resolveAPIKey(); got != "given" {
+		t.Fatalf("WithAPIKey(given): key = %q, want given", got)
+	}
+}
+
+// A command killed by a signal must not report exit code 0.
+func TestInsideRunSignal(t *testing.T) {
+	c, _ := newTestClient(t)
+	stdout, _, code, err := c.Inside.Run(context.Background(), "machine-1", "signal")
+	if code != -1 {
+		t.Fatalf("code = %d, want -1 for a signalled command", code)
+	}
+	if err == nil || !strings.Contains(err.Error(), "SIGKILL") {
+		t.Fatalf("err = %v, want it to name the signal", err)
+	}
+	if string(stdout) != "signal\n" {
+		t.Fatalf("stdout = %q, want output collected before the kill", stdout)
+	}
+}
+
+// A stream that ends without an exit is an error, not exit 0.
+func TestInsideRunNoExit(t *testing.T) {
+	c, _ := newTestClient(t)
+	_, _, code, err := c.Inside.Run(context.Background(), "machine-1", "noexit")
+	if code != -1 || err == nil {
+		t.Fatalf("code=%d err=%v, want -1 and an error", code, err)
+	}
+}
+
+// End sends the end marker and half-closes the stream.
+func TestCommandEndHalfCloses(t *testing.T) {
+	c, f := newTestClient(t)
+	cmd, err := c.Inside.Exec(context.Background(), "machine-1", "cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Close()
+	if err := cmd.End(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := cmd.Recv(); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !f.inside.sawEnd.Load() {
+		t.Fatal("server never saw the end marker")
+	}
+	if !f.inside.sawHalfClose.Load() {
+		t.Fatal("server never saw the half-close after End")
+	}
+}
+
+// Close abandons a command: the stream's context is cancelled and a
+// blocked Recv unblocks with an error instead of leaking.
+func TestCommandCloseCancels(t *testing.T) {
+	c, _ := newTestClient(t)
+	cmd, err := c.Inside.Exec(context.Background(), "machine-1", "hang")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmd.Recv(); err != nil { // the command's first output
+		t.Fatal(err)
+	}
+	if err := cmd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Close(); err != nil { // idempotent
+		t.Fatal(err)
+	}
+	if _, err := cmd.Recv(); err == nil || err == io.EOF {
+		t.Fatalf("Recv after Close = %v, want a cancellation error", err)
+	}
+}
+
+type stubExecStream struct {
+	grpc.ClientStream
+	sendErr        error
+	closeSendCalls atomic.Int32
+}
+
+func (s *stubExecStream) Send(*insidepb.ExecRequest) error { return s.sendErr }
+func (s *stubExecStream) Recv() (*insidepb.Written, error) { return nil, io.EOF }
+func (s *stubExecStream) CloseSend() error                 { s.closeSendCalls.Add(1); return nil }
+
+type stubInsideClient struct {
+	insidepb.InsideClient
+	stream insidepb.Inside_ExecClient
+	ctx    context.Context
+}
+
+func (s *stubInsideClient) Exec(ctx context.Context, _ ...grpc.CallOption) (insidepb.Inside_ExecClient, error) {
+	s.ctx = ctx
+	return s.stream, nil
+}
+
+// If sending the exec start fails, Exec closes the stream it opened.
+func TestExecSendFailureClosesStream(t *testing.T) {
+	stream := &stubExecStream{sendErr: status.Error(codes.Unavailable, "gone")}
+	stub := &stubInsideClient{stream: stream}
+	inside := &Inside{raw: stub}
+	if _, err := inside.Exec(context.Background(), "machine-1", "uname"); err == nil {
+		t.Fatal("want the send failure back")
+	}
+	if stream.closeSendCalls.Load() != 1 {
+		t.Fatalf("CloseSend called %d times, want 1", stream.closeSendCalls.Load())
+	}
+	if stub.ctx.Err() == nil {
+		t.Fatal("stream context not cancelled after the failed send")
+	}
+}
+
+// Logs maps stream errors to *Error, detail name included.
+func TestLogsErrorMapping(t *testing.T) {
+	c, _ := newTestClient(t)
+	stream, err := c.Inside.Logs(context.Background(), "missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stream.Recv()
+	var ve *Error
+	if !errors.As(err, &ve) || ve.Code != codes.NotFound || ve.Detail != "virtax.machine.NoSuchMachine" {
+		t.Fatalf("err = %v, want *Error NotFound / virtax.machine.NoSuchMachine", err)
+	}
+
+	stream, err = c.Inside.Logs(context.Background(), "machine-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := stream.Recv()
+	if err != nil || line.GetLine() != "hello from machine-1" {
+		t.Fatalf("line = %v, %v", line, err)
+	}
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("second Recv = %v, want io.EOF", err)
+	}
+}
+
+// TLS roots given through WithDialOptions must win over the default
+// credentials: the server presents a self-signed certificate that only
+// the caller's root pool trusts.
+func TestTLSRootsViaDialOptions(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		DNSNames:              []string{"localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	serverCert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certPEM) {
+		t.Fatal("root pool rejected the test certificate")
+	}
+
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+	})))
+	clusterctlpb.RegisterClusterServer(srv, &fakeCluster{})
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+
+	client, err := NewClient("https://localhost",
+		WithAPIKey(""),
+		WithDialOptions(
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return lis.DialContext(ctx)
+			}),
+			grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+				RootCAs:    pool,
+				ServerName: "localhost",
+			})),
+		))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := client.Cluster.Version(ctx); err != nil {
+		t.Fatalf("Version over caller-rooted TLS: %v (dial options not overriding defaults?)", err)
 	}
 }
