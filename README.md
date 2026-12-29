@@ -1,5 +1,7 @@
 # virtax-go
 
+[![CI](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml/badge.svg)](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 The Go SDK for [virtax](https://virtax.dev), a virtualization platform for
 fast microVMs. virtax ships official SDKs for Python, Rust and TypeScript;
 this is the missing Go one, built for the virtax Holiday Hackathon
@@ -275,6 +277,10 @@ the wrapped services, inside-exec streaming, the three examples, the
 fake-server test suite and this README. The `.proto` definitions
 themselves are upstream's, copied under their Apache-2.0 license with
 attribution in `proto/NOTICE.md`.
+
+## CI and integration tests
+
+CI (`.github/workflows/ci.yml`) runs `go vet ./...` and `go test ./...` on every push. Unit tests cover the hand-written layer (typed errors, NoLeader retry, leader following, event waits); the examples (`examples/quickstart`, `examples/exec-stream`, `examples/point-restore`) are integration tests that need a live virtax cluster on a real cloud VM, because microVM fork/snapshot/restore cannot be exercised on a shared CI runner. That is why this project needs sponsored cloud compute for CI: spinning up a virtax node per integration run.
 
 ## License
 
