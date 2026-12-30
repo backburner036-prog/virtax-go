@@ -11,7 +11,7 @@ Built by AKAS — Aksara Labs (https://aksaralabs.xyz).
 > **Sponsor this work:** Aksara Labs maintains open-source AI-agent tooling, dashboards, and SDKs in public. Sponsorship funds compute, CI, and maintenance time. Interested in sponsoring? See https://aksaralabs.xyz
 
 API reference: https://pkg.go.dev/github.com/backburner036-prog/virtax-go
-[![Go 1.22](https://img.shields.io/badge/Go-1.22-00ADD8.svg)](https://go.dev) [![CI](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml/badge.svg)](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Go 1.23](https://img.shields.io/badge/Go-1.22-00ADD8.svg)](https://go.dev) [![CI](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml/badge.svg)](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 The Go SDK for [virtax](https://virtax.dev), a virtualization platform for
 fast microVMs. virtax ships official SDKs for Python, Rust and TypeScript;
@@ -28,13 +28,21 @@ which holds all 21 generated clients. It has been run against a live
 virtax 0.1.24 cluster (see
 [Verified against a real cluster](#verified-against-a-real-cluster)).
 
+## Stability
+
+v1.0.0: the hand-written SDK subset and `client.Raw` are the stable API
+surface — breaking changes to the hand-written layer bump the major
+version. Scope stays honest: the hand-written layer wraps a subset of
+common calls, not the full official Python SDK; the rest is reachable
+through `client.Raw`. Troubleshooting: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
 ## Install
 
 ```sh
 go get github.com/backburner036-prog/virtax-go
 ```
 
-Go 1.22 or later. The only dependencies are gRPC and protobuf.
+Go 1.23 or later. The only dependencies are gRPC and protobuf.
 
 ## Quick start
 
