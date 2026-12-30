@@ -3,9 +3,20 @@
 All notable changes to this project are documented here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] — 2026-12-30
+## [1.0.0] — 2026-12-30
 
 ### Added
+
+- First stable release. The hand-written SDK subset and `client.Raw`
+  (all 21 generated gRPC clients) are now the v1 API surface: breaking
+  changes to the hand-written layer will bump the major version.
+  Honest scope, unchanged from the demo releases: the hand-written layer
+  wraps a subset of common calls, not the full official Python SDK
+  surface; everything else is reachable via `client.Raw`. Verified
+  against a live virtax 0.1.24 cluster; examples need a reachable
+  cluster, CI runs `go vet` + `go test`.
+- `docs/TROUBLESHOOTING.md`: connection, API key, leader, and example
+  failure checks.
 
 - `AGENTS.md` (instructions for AI agents and bots), `FAQ.md`, and this
   changelog; README now links all three under Docs.
