@@ -1,10 +1,15 @@
 # virtax-go
 
+![Banner](docs/banner.webp)
+
+Built by AKAS — Aksara Labs (https://aksaralabs.xyz).
+
+
 
 > **Sponsor this work:** Aksara Labs maintains open-source AI-agent tooling, dashboards, and SDKs in public. Sponsorship funds compute, CI, and maintenance time. Interested in sponsoring? See https://aksaralabs.xyz
 
 API reference: https://pkg.go.dev/github.com/backburner036-prog/virtax-go
-[![CI](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml/badge.svg)](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Go 1.22](https://img.shields.io/badge/Go-1.22-00ADD8.svg)](https://go.dev) [![CI](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml/badge.svg)](https://github.com/backburner036-prog/virtax-go/actions/workflows/ci.yml) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 The Go SDK for [virtax](https://virtax.dev), a virtualization platform for
 fast microVMs. virtax ships official SDKs for Python, Rust and TypeScript;
