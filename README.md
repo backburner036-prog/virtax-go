@@ -3,6 +3,8 @@
 ![Banner](docs/banner.webp)
 
 Built by AKAS — Aksara Labs (https://aksaralabs.xyz).
+**Docs:** [FAQ](FAQ.md) · [AGENTS.md](AGENTS.md) · [CHANGELOG](CHANGELOG.md)
+
 
 
 
