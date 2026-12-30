@@ -9,6 +9,9 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `AGENTS.md` (instructions for AI agents and bots), `FAQ.md`, and this
   changelog; README now links all three under Docs.
+- Dependency update: `google.golang.org/protobuf` bumped to v1.36.12
+  via Dependabot (CI green). Repository homepage now points to the
+  pkg.go.dev documentation.
 
 ## [0.2.0-demo] — 2026-12-28
 
