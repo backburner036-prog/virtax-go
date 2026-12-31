@@ -284,7 +284,9 @@ func (w *wireConn) Invoke(ctx context.Context, method string, args, reply any, o
 		w.moveOn()
 		// Find the leader again, as a call made again would; bounded
 		// so the failure still surfaces promptly.
-		findCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Detached from the caller's cancellation so the leader is
+		// still rediscovered for the next call; values carry over.
+		findCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		w.findLeader(findCtx)
 		cancel()
 	}
