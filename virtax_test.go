@@ -20,6 +20,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -314,11 +315,74 @@ func newTestClient(t *testing.T, dialOpts ...grpc.DialOption) (*Client, *fakes) 
 func TestNewClientFromEnv(t *testing.T) {
 	t.Setenv("VIRTAX_API", "control.example")
 	t.Setenv("VIRTAX_API_KEY", "test-key")
-	c, err := NewClient("")
+	c, err := NewClient("", WithInsecurePlaintext())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
+}
+
+func TestNewClientPlaintextAPIKeyRequiresOptIn(t *testing.T) {
+	t.Setenv("VIRTAX_API_KEY", "")
+	tests := []struct {
+		name    string
+		api     string
+		opts    []Option
+		wantErr bool
+	}{
+		{name: "plaintext with key", api: "api.example.com:7400", opts: []Option{WithAPIKey("test-key")}, wantErr: true},
+		{name: "plaintext with key opt-in", api: "api.example.com:7400", opts: []Option{WithAPIKey("test-key"), WithInsecurePlaintext()}},
+		{name: "plaintext without key", api: "api.example.com:7400", opts: []Option{WithAPIKey("")}},
+		{name: "https with key", api: "https://api.example.com", opts: []Option{WithAPIKey("test-key")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := NewClient(tt.api, tt.opts...)
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "WithInsecurePlaintext") {
+					t.Fatalf("NewClient() error = %v, want plaintext-key opt-in error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestClientCloseLeavesBorrowedConnOpenAndClosesDialedConn(t *testing.T) {
+	borrowed, err := grpc.NewClient("passthrough:///borrowed",
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer borrowed.Close()
+	c, err := NewClient("", withConn(borrowed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := borrowed.GetState(); got == connectivity.Shutdown {
+		t.Fatal("Client.Close shut down a borrowed connection")
+	}
+
+	c, err = NewClient("https://api.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialed := c.wire.single.(*grpc.ClientConn)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := dialed.GetState(); got != connectivity.Shutdown {
+		t.Fatalf("Client.Close left an SDK-dialed connection in state %s", got)
+	}
 }
 
 func TestNewClientNoAPI(t *testing.T) {

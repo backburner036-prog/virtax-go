@@ -172,13 +172,14 @@ type Client struct {
 type Option func(*config)
 
 type config struct {
-	apiKey     string
-	apiKeySet  bool // WithAPIKey was given, even with ""
-	leaderWait time.Duration
-	dialOpts   []grpc.DialOption
-	conn       grpc.ClientConnInterface // tests: a bufconn connection
-	resolve    func(ctx context.Context, host string) ([]string, error)
-	dial       func(target string) (*grpc.ClientConn, error)
+	apiKey                string
+	apiKeySet             bool // WithAPIKey was given, even with ""
+	insecurePlaintext     bool
+	leaderWait            time.Duration
+	dialOpts              []grpc.DialOption
+	conn                  grpc.ClientConnInterface // tests: a bufconn connection
+	resolve               func(ctx context.Context, host string) ([]string, error)
+	dial                  func(target string) (*grpc.ClientConn, error)
 }
 
 // WithAPIKey sets the API key (or session token) every call carries,
@@ -186,6 +187,12 @@ type config struct {
 // even when VIRTAX_API_KEY is set in the environment.
 func WithAPIKey(key string) Option {
 	return func(c *config) { c.apiKey, c.apiKeySet = key, true }
+}
+
+// WithInsecurePlaintext allows an API key to be sent over a plaintext
+// connection. Use it only on a trusted network.
+func WithInsecurePlaintext() Option {
+	return func(c *config) { c.insecurePlaintext = true }
 }
 
 // resolveAPIKey is the key calls carry: the WithAPIKey value when the
@@ -299,6 +306,9 @@ func NewClient(api string, opts ...Option) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		if key != "" && !tls && !cfg.insecurePlaintext {
+			return nil, errors.New("virtax: sending an API key over plaintext requires WithInsecurePlaintext")
+		}
 		// Defaults first, the caller's dial options after: in gRPC the
 		// last transport-credentials option wins, so WithDialOptions
 		// can override the default TLS roots (or plaintext) instead of
@@ -323,7 +333,7 @@ func NewClient(api string, opts ...Option) (*Client, error) {
 			if err != nil {
 				return nil, err
 			}
-			wire = &wireConn{single: conn, leaderWait: cfg.leaderWait}
+			wire = &wireConn{single: conn, ownsSingle: true, leaderWait: cfg.leaderWait}
 		}
 	}
 
@@ -364,8 +374,8 @@ func NewClient(api string, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-// Close releases the connection. A client built on a borrowed connection
-// (tests) closes nothing.
+// Close releases connections created by this client. A borrowed connection
+// is left open.
 func (c *Client) Close() error {
 	if c.wire == nil {
 		return nil

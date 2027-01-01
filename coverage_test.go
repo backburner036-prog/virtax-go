@@ -19,6 +19,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -625,9 +626,9 @@ func TestRetryBackoffAndContextCancel(t *testing.T) {
 	}
 }
 
-// Closing a client releases both followed-node connections and a
+// Closing a client releases followed-node connections but not a borrowed
 // single-endpoint connection.
-func TestWireCloseReleasesConns(t *testing.T) {
+func TestWireCloseRespectsConnectionOwnership(t *testing.T) {
 	single, err := grpc.NewClient("127.0.0.1:1", grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatal(err)
@@ -640,8 +641,17 @@ func TestWireCloseReleasesConns(t *testing.T) {
 	if err := w.close(); err != nil {
 		t.Fatal(err)
 	}
+	if err := w.close(); err != nil {
+		t.Fatal(err)
+	}
 	if !w.closed || w.conns != nil {
 		t.Fatal("close did not mark closed and drop conns")
+	}
+	if got := single.GetState(); got == connectivity.Shutdown {
+		t.Fatal("close shut down a borrowed single-endpoint connection")
+	}
+	if got := node.GetState(); got != connectivity.Shutdown {
+		t.Fatalf("close left an SDK-owned followed-node connection in state %s", got)
 	}
 }
 
