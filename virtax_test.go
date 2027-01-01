@@ -90,7 +90,10 @@ func (f *fakeMachine) Get(_ context.Context, req *machinectlpb.GetRequest) (*clu
 	return &clusterpb.Placed{Id: req.Machine, Phase: machinepb.Phase(f.phase.Load())}, nil
 }
 
-func (f *fakeMachine) List(context.Context, *machinectlpb.ListRequest) (*machinectlpb.ListAnswer, error) {
+func (f *fakeMachine) List(_ context.Context, req *machinectlpb.ListRequest) (*machinectlpb.ListAnswer, error) {
+	if req.Matching.GetName() == "boom" {
+		return nil, status.Error(codes.Internal, "list boom")
+	}
 	return &machinectlpb.ListAnswer{Machines: []*clusterpb.Placed{{Id: "machine-1"}}}, nil
 }
 
@@ -116,6 +119,9 @@ func (fakeDisk) Copy(_ context.Context, req *diskpb.CopyRequest) (*machinepb.Dis
 }
 
 func (fakeDisk) FromUrl(_ context.Context, req *diskpb.FromUrlRequest) (*machinepb.Disk, error) {
+	if strings.Contains(req.Url, "missing") {
+		return &machinepb.Disk{Id: "disk-failed"}, nil
+	}
 	return &machinepb.Disk{Id: "disk-efi", Name: req.Described.GetName()}, nil
 }
 
@@ -132,7 +138,10 @@ func (fakeDisk) Ready(_ context.Context, req *diskpb.ReadyRequest) (*machinepb.D
 	}}, nil
 }
 
-func (fakeDisk) List(context.Context, *diskpb.ListRequest) (*diskpb.ListAnswer, error) {
+func (fakeDisk) List(_ context.Context, req *diskpb.ListRequest) (*diskpb.ListAnswer, error) {
+	if req.Matching.GetName() == "boom" {
+		return nil, status.Error(codes.Internal, "list boom")
+	}
 	return &diskpb.ListAnswer{Disks: []*machinepb.Disk{{Id: "disk-1"}}}, nil
 }
 
@@ -140,7 +149,10 @@ type fakeNetwork struct {
 	networkpb.UnimplementedNetworkServer
 }
 
-func (fakeNetwork) List(context.Context, *networkpb.ListRequest) (*networkpb.ListAnswer, error) {
+func (fakeNetwork) List(_ context.Context, req *networkpb.ListRequest) (*networkpb.ListAnswer, error) {
+	if req.Matching.GetName() == "boom" {
+		return nil, status.Error(codes.Internal, "list boom")
+	}
 	return &networkpb.ListAnswer{Networks: []*machinepb.Network{{Id: "net-1"}}}, nil
 }
 
@@ -149,24 +161,42 @@ type fakePoint struct {
 }
 
 func (fakePoint) Ready(_ context.Context, req *pointpb.ReadyRequest) (*machinepb.Point, error) {
+	if req.Point == "failed" {
+		failed := "capture lost"
+		return &machinepb.Point{Id: req.Point, Failed: &failed}, nil
+	}
+	if req.Point == "noboot" {
+		return &machinepb.Point{Id: req.Point, Ready: true, Disks: []*machinepb.PointDisk{
+			{Name: "data", Disk: "disk-data"},
+		}}, nil
+	}
 	return &machinepb.Point{Id: req.Point, Ready: true, Disks: []*machinepb.PointDisk{
 		{Name: "boot", Disk: "disk-boot"}, {Name: "data", Disk: "disk-data"},
 	}}, nil
 }
 
-func (fakePoint) List(context.Context, *pointpb.ListRequest) (*pointpb.ListAnswer, error) {
+func (fakePoint) List(_ context.Context, req *pointpb.ListRequest) (*pointpb.ListAnswer, error) {
+	if req.Matching.GetName() == "boom" {
+		return nil, status.Error(codes.Internal, "list boom")
+	}
 	return &pointpb.ListAnswer{Points: []*machinepb.Point{{Id: "point-1", Ready: true}}}, nil
 }
 
 type fakeHost struct{ hostpb.UnimplementedHostServer }
 
-func (fakeHost) List(context.Context, *hostpb.ListRequest) (*hostpb.ListAnswer, error) {
+func (fakeHost) List(_ context.Context, req *hostpb.ListRequest) (*hostpb.ListAnswer, error) {
+	if req.Matching.GetName() == "boom" {
+		return nil, status.Error(codes.Internal, "list boom")
+	}
 	return &hostpb.ListAnswer{Hosts: []*clusterpb.Host{{Id: "host-1"}}}, nil
 }
 
 type fakeZone struct{ zonepb.UnimplementedZoneServer }
 
-func (fakeZone) List(context.Context, *zonepb.ListRequest) (*zonepb.ListAnswer, error) {
+func (fakeZone) List(_ context.Context, req *zonepb.ListRequest) (*zonepb.ListAnswer, error) {
+	if req.Matching.GetName() == "boom" {
+		return nil, status.Error(codes.Internal, "list boom")
+	}
 	return &zonepb.ListAnswer{Zones: []*clusterpb.Zone{{Id: "zone-1"}}}, nil
 }
 
@@ -174,7 +204,10 @@ type fakeSecret struct {
 	secretpb.UnimplementedSecretServer
 }
 
-func (fakeSecret) ListStores(context.Context, *secretpb.ListStoresRequest) (*secretpb.ListStoresAnswer, error) {
+func (fakeSecret) ListStores(_ context.Context, req *secretpb.ListStoresRequest) (*secretpb.ListStoresAnswer, error) {
+	if req.Matching.GetName() == "boom" {
+		return nil, status.Error(codes.Internal, "list boom")
+	}
 	return &secretpb.ListStoresAnswer{Stores: []*machinepb.SecretStore{{Id: "store-1"}}}, nil
 }
 
