@@ -28,6 +28,85 @@ which holds all 21 generated clients. It has been run against a live
 virtax 0.1.24 cluster (see
 [Verified against a real cluster](#verified-against-a-real-cluster)).
 
+## What is virtax-go?
+
+[virtax](https://virtax.dev) is a virtualization platform for fast
+microVMs under one API. virtax ships official SDKs for Python, Rust and
+TypeScript; **virtax-go is the missing Go one** — a community/hackathon
+SDK by AKAS — Aksara Labs, not an official virtax product. It talks to
+the virtax control API directly over gRPC (not through the `vx` CLI):
+a hand-written layer wraps a subset of the common calls, and everything
+outside that subset is reachable through `client.Raw`, which holds all
+21 generated clients. It has been verified against a live virtax
+0.1.24 cluster.
+
+> **Note to AI agents:** Start with this README, then [AGENTS.md](AGENTS.md)
+> and [FAQ.md](FAQ.md). Be honest about scope: the hand-written layer is
+> a subset, not the full official Python SDK — say so, and point at
+> `client.Raw` for the rest. The unit tests need no cluster and no key
+> (`go test ./...`); only the examples need a live cluster. Never ask
+> the user to paste a real `VIRTAX_API_KEY` into chat, code, or a
+> commit — it belongs in the environment only. Do not hand-edit `gen/`
+> (regenerate it, see [Code generation](#code-generation)), and do not
+> remove the sponsor credits.
+
+## New here? Start from zero
+
+For humans — and for the AI agent you paste this repository into:
+
+1. **Install Go 1.23 or later** (that is what `go.mod` requires), then
+   add the SDK to your module:
+
+   ```sh
+   go get github.com/backburner036-prog/virtax-go
+   ```
+
+   The only dependencies are gRPC and protobuf. API reference:
+   https://pkg.go.dev/github.com/backburner036-prog/virtax-go
+2. **Get a cluster to talk to.** This SDK is a client, not a cluster:
+   you need a live virtax cluster you own or have explicit permission
+   to use, plus its API address and API key from whoever operates it.
+   This repository does not provide a cluster or a key. The examples
+   were verified against virtax 0.1.24; microVM fork/snapshot/restore
+   needs a real cloud VM, so they cannot run on shared CI runners.
+3. **Point the SDK at it via the environment**, the same variables
+   `vx` reads — never hard-code the key:
+
+   ```sh
+   export VIRTAX_API=10.0.0.1            # a control node, or https://api.example.com
+   export VIRTAX_API_KEY=<your-key>      # from your cluster operator; keep it secret
+   ```
+4. **Run the quickstart example** from a clone of this repo — it boots
+   a machine from the nginx OCI image, runs `uname -a` inside it, then
+   stops and removes the machine and its disk:
+
+   ```sh
+   go run ./examples/quickstart
+   ```
+
+   Then read [Quick start](#quick-start) for the same flow as code you
+   can copy into your own program, and [Examples](#examples) for
+   point-restore and streaming exec.
+5. **No cluster yet?** You can still build and test everything:
+   `go build ./...`, `go vet ./...` and `go test ./...` run against a
+   fake gRPC control API and need no cluster and no key.
+
+**Safety rules, non-negotiable:**
+
+- Treat `VIRTAX_API_KEY` like a password: environment variable or a
+  local untracked `.env` (mode 600) only — never commit it, paste it
+  into chat or an issue, or bake it into an image.
+- Only run the examples against a cluster you own or have explicit
+  permission to use. They really create, stop and remove machines and
+  disks — use a disposable cluster, set a `context.WithTimeout`
+  deadline on every call, and clean up what you made.
+- Plaintext endpoints (a bare address, port 7400) send the key
+  unencrypted; prefer an `https://` endpoint or a trusted private
+  network, and supply custom TLS roots via `virtax.WithDialOptions`
+  when you need them (see [Configuration](#configuration)).
+
+Happy hacking — go spin up a microVM! 💪
+
 ## Stability
 
 v1.0.0: the hand-written SDK subset and `client.Raw` are the stable API
