@@ -73,7 +73,7 @@ For humans — and for the AI agent you paste this repository into:
    `vx` reads — never hard-code the key:
 
    ```sh
-   export VIRTAX_API=10.0.0.1            # a control node, or https://api.example.com
+   export VIRTAX_API=https://api.example.com # use HTTPS, or a trusted private network
    export VIRTAX_API_KEY=<your-key>      # from your cluster operator; keep it secret
    ```
 4. **Run the quickstart example** from a clone of this repo — it boots
@@ -100,10 +100,11 @@ For humans — and for the AI agent you paste this repository into:
   permission to use. They really create, stop and remove machines and
   disks — use a disposable cluster, set a `context.WithTimeout`
   deadline on every call, and clean up what you made.
-- Plaintext endpoints (a bare address, port 7400) send the key
-  unencrypted; prefer an `https://` endpoint or a trusted private
-  network, and supply custom TLS roots via `virtax.WithDialOptions`
-  when you need them (see [Configuration](#configuration)).
+- A plaintext endpoint cannot send an API key unless you explicitly opt
+  in with `virtax.WithInsecurePlaintext()`; use that only on a trusted
+  private network. Prefer an `https://` endpoint, and supply custom TLS
+  roots via `virtax.WithDialOptions` when needed (see
+  [Configuration](#configuration)).
 
 Happy hacking — go spin up a microVM! 💪
 
@@ -159,7 +160,7 @@ for _, disk := range removed.Left { client.Disk.Remove(ctx, disk) }
 Run it against a cluster you can reach:
 
 ```sh
-export VIRTAX_API=10.0.0.1            # a control node, or https://api.example.com
+export VIRTAX_API=https://api.example.com
 export VIRTAX_API_KEY=<operator key>  # as vx reads them
 go run ./examples/quickstart
 ```
@@ -184,6 +185,7 @@ Python SDK do, and options override it:
 | --- | --- | --- | --- |
 | API address | `VIRTAX_API` | `NewClient("…")` argument | `https://name` = the API as the outside reaches it (TLS, port 443); a bare name/address = a control node (plaintext, port 7400); `host:port` taken as given, plaintext. IPv6 works bare (`2001:db8::1`), bracketed (`[2001:db8::1]`), or bracketed with a port (`[2001:db8::1]:9999`). |
 | API key | `VIRTAX_API_KEY` | `virtax.WithAPIKey(key)` | Sent on every call as `authorization: Bearer <key>`. `WithAPIKey("")` is explicit: no key is sent, even if `VIRTAX_API_KEY` is set. |
+| Plaintext API key | — | `virtax.WithInsecurePlaintext()` | Required to send a non-empty API key over a plaintext endpoint; use only on a trusted network. |
 | Leader wait | — | `virtax.WithLeaderWait(d)` | How long a leaderless refusal is retried; default 10s, `0` disables. |
 | gRPC dial options | — | `virtax.WithDialOptions(...)` | TLS roots, interceptors, message sizes, … Applied after this client's defaults, so transport credentials given here override the default TLS/plaintext credentials — that is how custom TLS roots are supplied. |
 

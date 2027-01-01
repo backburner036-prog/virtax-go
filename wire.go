@@ -37,9 +37,10 @@ import (
 type wireConn struct {
 	leaderWait time.Duration
 
-	// single is the one endpoint of an https:// API or a borrowed
-	// test connection; when set, there is no leader to follow.
-	single grpc.ClientConnInterface
+	// single is one endpoint with nothing to follow; ownsSingle marks
+	// whether this client created it or the caller supplied it.
+	single      grpc.ClientConnInterface
+	ownsSingle  bool
 
 	host     string // cluster name or address to resolve
 	port     int
@@ -315,6 +316,9 @@ func (w *wireConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method 
 func (w *wireConn) close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
 	w.closed = true
 	var first error
 	for _, conn := range w.conns {
@@ -323,12 +327,13 @@ func (w *wireConn) close() error {
 		}
 	}
 	w.conns = nil
-	if w.single != nil {
+	if w.ownsSingle && w.single != nil {
 		if cc, ok := w.single.(*grpc.ClientConn); ok {
 			if err := cc.Close(); err != nil && first == nil {
 				first = err
 			}
 		}
+		w.ownsSingle = false
 	}
 	return first
 }
