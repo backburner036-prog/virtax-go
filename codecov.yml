@@ -1,0 +1,6 @@
+# Coverage measures the hand-written SDK layer. gen/ is generated
+# protobuf/gRPC code (vendored, regenerated from proto/) and examples/
+# need a live cluster, so neither is unit-testable here.
+ignore:
+  - "gen/**/*"
+  - "examples/**/*"
